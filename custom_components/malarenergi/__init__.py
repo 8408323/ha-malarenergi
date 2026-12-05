@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import re
 import secrets
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -64,7 +65,22 @@ class MalarenergiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     async def _get(self, path: str, **params) -> Any:
         return await self.client.get(path.format(cid=self.client.customer_id), **params)
 
+    async def _section(self, previous: Any, what: str, fetch: Callable[[], Awaitable[Any]]) -> Any:
+        """One part of a refresh. When the API answers it with an HTTP error (a 5xx now and then) the previous
+        value is kept, so one flaky endpoint doesn't make every entity unavailable; without a previous value
+        (first refresh) the error stands. Network errors and timeouts still fail the refresh as before."""
+        try:
+            return await fetch()
+        except AuthError:
+            raise
+        except MalarenergiError as err:
+            if previous is None:
+                raise
+            _LOGGER.warning("Keeping the previous %s, refreshing it failed: %s", what, err)
+            return previous
+
     async def _async_update_data(self) -> dict[str, Any]:
+        prev = self.data or {}
         try:
             if not self.client.customer_id:
                 await self.client.account()
@@ -83,16 +99,20 @@ class MalarenergiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 if not mp:
                     continue
                 q = {"facilityKey": f.key, "meteringPointId": mp.id, "privateCustomer": "true"}
-                out[kind] = {
-                    "point": mp.id,
-                    "daily": parse.series(
+
+                async def fetch_daily(q=q):
+                    return parse.series(
                         await self._get(
                             "/api/v2/customers/{cid}/infraserviceSeries/el",
                             resolution="day",
                             **{"from": _iso(start), "to": _iso(now)},
                             **q,
                         )
-                    ),
+                    )
+
+                out[kind] = {
+                    "point": mp.id,
+                    "daily": await self._section((prev.get(kind) or {}).get("daily"), f"{kind} series", fetch_daily),
                 }
                 try:
                     out[kind]["peak"] = parse.peak(
@@ -106,17 +126,30 @@ class MalarenergiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 except MalarenergiError:
                     out[kind]["peak"] = None
             out["fuse"] = f.point("CONSUMPTION").fuse if f and f.point("CONSUMPTION") else None
-            out["invoices"] = parse.invoices(
-                await self._get(
-                    "/api/v3/customers/{cid}/invoices",
-                    page=1,
-                    pageSize=1000,
-                    **{"from": (now - timedelta(days=3650)).strftime("%Y-%m-%d"), "to": now.strftime("%Y-%m-%d")},
+
+            async def fetch_invoices():
+                return parse.invoices(
+                    await self._get(
+                        "/api/v3/customers/{cid}/invoices",
+                        page=1,
+                        pageSize=1000,
+                        **{"from": (now - timedelta(days=3650)).strftime("%Y-%m-%d"), "to": now.strftime("%Y-%m-%d")},
+                    )
                 )
-            )
-            out["han"] = parse.han_ports(await self._get("/api/v2/hanport/{cid}"))
-            out["unread"] = parse.unread_inbox(await self._get("/api/v3/customers/{cid}/inbox"))
-            out["overdue"] = parse.overdue_invoices(await self._get("/api/v3/dashboard/{cid}/headsup"))
+
+            async def fetch_han():
+                return parse.han_ports(await self._get("/api/v2/hanport/{cid}"))
+
+            async def fetch_unread():
+                return parse.unread_inbox(await self._get("/api/v3/customers/{cid}/inbox"))
+
+            async def fetch_overdue():
+                return parse.overdue_invoices(await self._get("/api/v3/dashboard/{cid}/headsup"))
+
+            out["invoices"] = await self._section(prev.get("invoices"), "invoices", fetch_invoices)
+            out["han"] = await self._section(prev.get("han"), "HAN port", fetch_han)
+            out["unread"] = await self._section(prev.get("unread"), "inbox", fetch_unread)
+            out["overdue"] = await self._section(prev.get("overdue"), "overdue invoices", fetch_overdue)
         except AuthError as err:
             async_create_auth_issue(self.hass, self.config_entry)
             await self.notify(
@@ -125,7 +158,6 @@ class MalarenergiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             raise ConfigEntryAuthFailed(str(err)) from err
         except MalarenergiError as err:
             raise UpdateFailed(str(err)) from err
-        prev = self.data or {}
         await self._announce(out["invoices"])
         if prev:
             if (out.get("overdue") or 0) > (prev.get("overdue") or 0):
