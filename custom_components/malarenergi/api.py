@@ -54,6 +54,14 @@ class AuthError(MalarenergiError):
     """Tokens rejected / refresh failed: a new BankID login is needed."""
 
 
+class HttpStatusError(MalarenergiError):
+    """The API answered a data request with an HTTP error status."""
+
+    def __init__(self, message: str, status: int) -> None:
+        super().__init__(message)
+        self.status = status
+
+
 def _hidden(page: str, field_id: str) -> str:
     m = re.search(rf'id="{field_id}"[^>]*value="([^"]*)"', page) or re.search(
         rf'name="{field_id}"[^>]*value="([^"]*)"', page
@@ -244,7 +252,7 @@ class MalarenergiClient:
                     await self._refresh(token)
                     continue
                 if r.status >= 400:
-                    raise MalarenergiError(f"{method} {path.split('?')[0]} -> {r.status}")
+                    raise HttpStatusError(f"{method} {path.split('?')[0]} -> {r.status}", r.status)
                 if raw:
                     return await r.read(), r.headers.get("Content-Type", "")
                 if r.status == 204:
