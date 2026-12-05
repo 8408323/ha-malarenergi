@@ -20,6 +20,7 @@ Data: https://mitt-bff.malarenergi.se/api/v{1,2,3}/... with ``Authorization: Bea
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import html
@@ -40,6 +41,8 @@ SCOPE = "openid profile myme_bff_api myme_profile IdentityServerApi offline_acce
 # BankID's universal link: opens the BankID app on iOS and Android, also from in-app web views where the
 # legacy bankid:/// scheme is often ignored. Without the app installed it shows BankID's own page.
 BANKID_APP = "https://app.bankid.com/"
+# HA's shared session waits up to 5 minutes for a response; a hung request would stall a whole refresh
+REQUEST_TIMEOUT = aiohttp.ClientTimeout(total=60)
 UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Safari/537.36"
 
 
@@ -79,8 +82,13 @@ class Tokens:
     expires_at: float
 
     @classmethod
-    def from_response(cls, data: dict[str, Any]) -> Tokens:
-        return cls(data["access_token"], data.get("refresh_token", ""), time.time() + int(data.get("expires_in", 3600)))
+    def from_response(cls, data: dict[str, Any], refresh_token: str = "") -> Tokens:
+        """refresh_token: the one in use, kept when the response doesn't rotate it (omits ``refresh_token``)."""
+        return cls(
+            data["access_token"],
+            data.get("refresh_token") or refresh_token,
+            time.time() + int(data.get("expires_in", 3600)),
+        )
 
     def as_dict(self) -> dict[str, Any]:
         return {"access_token": self.access_token, "refresh_token": self.refresh_token, "expires_at": self.expires_at}
@@ -202,25 +210,38 @@ class MalarenergiClient:
         self.tokens = tokens
         self._on_tokens = on_tokens  # persist rotated refresh tokens
         self.customer_id: str | None = None
+        self._refresh_lock = asyncio.Lock()
 
-    async def _refresh(self) -> None:
-        data = {"grant_type": "refresh_token", "client_id": CLIENT_ID, "refresh_token": self.tokens.refresh_token}
-        async with self._s.post(f"{IDENTITY}/connect/token", data=data, headers={"User-Agent": UA}) as r:
-            if r.status in (400, 401):
-                raise AuthError("refresh token rejected")
-            r.raise_for_status()
-            self.tokens = Tokens.from_response(await r.json())
-        if self._on_tokens:
-            self._on_tokens(self.tokens)
+    async def _refresh(self, stale: str) -> None:
+        """Renew the tokens. ``stale`` is the access token that expired or was rejected.
+
+        Serialised: the refresh token is rotated, so a second concurrent refresh with the old one is rejected
+        (400) and would look like a lost login. A caller that waited for the lock finds new tokens and returns.
+        """
+        async with self._refresh_lock:
+            if self.tokens.access_token != stale:
+                return  # refreshed by another request while this one waited
+            data = {"grant_type": "refresh_token", "client_id": CLIENT_ID, "refresh_token": self.tokens.refresh_token}
+            async with self._s.post(
+                f"{IDENTITY}/connect/token", data=data, headers={"User-Agent": UA}, timeout=REQUEST_TIMEOUT
+            ) as r:
+                if r.status in (400, 401):
+                    raise AuthError("refresh token rejected")
+                r.raise_for_status()
+                self.tokens = Tokens.from_response(await r.json(), self.tokens.refresh_token)
+            if self._on_tokens:
+                self._on_tokens(self.tokens)
 
     async def request(self, method: str, path: str, *, raw: bool = False, **kw) -> Any:
         if time.time() > self.tokens.expires_at - 60:
-            await self._refresh()
+            await self._refresh(self.tokens.access_token)
+        kw.setdefault("timeout", REQUEST_TIMEOUT)
         for attempt in (0, 1):
-            headers = {"Authorization": f"Bearer {self.tokens.access_token}", "User-Agent": UA}
+            token = self.tokens.access_token
+            headers = {"Authorization": f"Bearer {token}", "User-Agent": UA}
             async with self._s.request(method, f"{BFF}{path}", headers=headers, **kw) as r:
                 if r.status == 401 and attempt == 0:
-                    await self._refresh()
+                    await self._refresh(token)
                     continue
                 if r.status >= 400:
                     raise MalarenergiError(f"{method} {path.split('?')[0]} -> {r.status}")
@@ -238,13 +259,16 @@ class MalarenergiClient:
         acc = await self.get("/api/v2/account")
         if not self.customer_id:
             if time.time() > self.tokens.expires_at - 60:
-                await self._refresh()
+                await self._refresh(self.tokens.access_token)
             async with self._s.get(
                 f"{IDENTITY}/connect/userinfo",
                 headers={"Authorization": f"Bearer {self.tokens.access_token}", "User-Agent": UA},
+                timeout=REQUEST_TIMEOUT,
             ) as r:
                 if r.status == 401:
                     raise AuthError("userinfo rejected")
+                if r.status >= 400:  # e.g. a 5xx error page: transient, not an unreadable answer
+                    raise MalarenergiError(f"GET /connect/userinfo -> {r.status}")
                 info = await r.json(content_type=None)
             cid = info.get("mecid")
             self.customer_id = str(cid[0] if isinstance(cid, list) else cid) if cid else None
