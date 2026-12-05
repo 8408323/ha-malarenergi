@@ -113,7 +113,7 @@ def _refresh(mod, self):
 
 def test_http_errors_keep_previous_data_but_the_first_refresh_fails():
     mod = _load()
-    err = mod.MalarenergiError("GET /api/v2/customers/1/infraserviceSeries/el -> 503")
+    err = mod.HttpStatusError("GET /api/v2/customers/1/infraserviceSeries/el -> 503", 503)
 
     self, errors = _coordinator(mod)
     errors["infraserviceSeries"] = err
@@ -139,6 +139,27 @@ def test_http_errors_keep_previous_data_but_the_first_refresh_fails():
     assert second["han"] == first["han"] and second["unread"] == first["unread"]
     assert second["overdue"] == 3  # fetched fine
     mod.ir.async_create_issue.assert_not_called()
+
+
+def test_client_errors_are_not_masked_by_previous_data():
+    mod = _load()
+    self, errors = _coordinator(mod)
+    first = _refresh(mod, self)
+    self, errors = _coordinator(mod, data=first)
+    errors["inbox"] = mod.HttpStatusError("GET /api/v3/customers/1/inbox -> 401", 401)  # 401 after a refresh
+    with pytest.raises(sys.modules["homeassistant.helpers.update_coordinator"].UpdateFailed):
+        _refresh(mod, self)
+
+
+def test_previous_series_of_another_metering_point_is_not_reused():
+    mod = _load()
+    self, errors = _coordinator(mod)
+    first = _refresh(mod, self)
+    first["CONSUMPTION"]["point"] = "old-meter"
+    self, errors = _coordinator(mod, data=first)
+    errors["infraserviceSeries"] = mod.HttpStatusError("GET /api/v2/customers/1/infraserviceSeries/el -> 503", 503)
+    with pytest.raises(sys.modules["homeassistant.helpers.update_coordinator"].UpdateFailed):
+        _refresh(mod, self)
 
 
 def test_auth_errors_are_not_swallowed():

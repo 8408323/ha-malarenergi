@@ -26,7 +26,7 @@ from homeassistant.loader import IntegrationNotFound, async_get_integration
 from homeassistant.util import dt as dt_util
 
 from . import parse
-from .api import AuthError, MalarenergiClient, MalarenergiError, Tokens
+from .api import AuthError, HttpStatusError, MalarenergiClient, MalarenergiError, Tokens
 from .const import CONF_TOKENS, DOMAIN, SCAN_MINUTES
 
 _LOGGER = logging.getLogger(__name__)
@@ -66,15 +66,14 @@ class MalarenergiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         return await self.client.get(path.format(cid=self.client.customer_id), **params)
 
     async def _section(self, previous: Any, what: str, fetch: Callable[[], Awaitable[Any]]) -> Any:
-        """One part of a refresh. When the API answers it with an HTTP error (a 5xx now and then) the previous
-        value is kept, so one flaky endpoint doesn't make every entity unavailable; without a previous value
-        (first refresh) the error stands. Network errors and timeouts still fail the refresh as before."""
+        """One part of a refresh. When the API answers it with a server error (a 5xx or 429 now and then) the
+        previous value is kept, so one flaky endpoint doesn't make every entity unavailable; without a previous
+        value (first refresh) the error stands. Other HTTP errors (e.g. a 401 that survived a token refresh),
+        network errors and timeouts still fail the refresh as before."""
         try:
             return await fetch()
-        except AuthError:
-            raise
-        except MalarenergiError as err:
-            if previous is None:
+        except HttpStatusError as err:
+            if previous is None or (err.status < 500 and err.status != 429):
                 raise
             _LOGGER.warning("Keeping the previous %s, refreshing it failed: %s", what, err)
             return previous
@@ -110,9 +109,12 @@ class MalarenergiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         )
                     )
 
+                # only the same metering point's series may stand in for a failed one
+                prev_kind = prev.get(kind) or {}
+                prev_daily = prev_kind.get("daily") if prev_kind.get("point") == mp.id else None
                 out[kind] = {
                     "point": mp.id,
-                    "daily": await self._section((prev.get(kind) or {}).get("daily"), f"{kind} series", fetch_daily),
+                    "daily": await self._section(prev_daily, f"{kind} series", fetch_daily),
                 }
                 try:
                     out[kind]["peak"] = parse.peak(
