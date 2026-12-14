@@ -96,21 +96,6 @@ def test_powerhub_state():
     assert asyncio.run(mod._powerhub_state(hass(["entry"]))) == "missing"  # stale entry after uninstall
 
 
-def test_auth_issue_links_to_the_panel_and_is_removed_with_the_entry():
-    mod = _load()
-    mod.ir = MagicMock()
-    entry = types.SimpleNamespace(entry_id="e1", title="Mälarenergi")
-    mod.async_create_auth_issue("hass", entry)
-    args, kwargs = mod.ir.async_create_issue.call_args
-    assert args[1:] == ("malarenergi", "bankid_expired_e1")
-    assert kwargs["learn_more_url"] == "homeassistant://malarenergi"
-    assert kwargs["severity"] == mod.ir.IssueSeverity.ERROR
-    assert kwargs["translation_key"] == "bankid_expired"
-
-    asyncio.run(mod.async_remove_entry("hass", entry))
-    mod.ir.async_delete_issue.assert_called_once_with("hass", "malarenergi", "bankid_expired_e1")
-
-
 def test_panel_commands_answer_cleanly_when_setup_failed():
     # the login expired at startup: no coordinator, but the panel is registered and must not crash
     comps = sys.modules.setdefault("homeassistant.components", MagicMock())
@@ -131,12 +116,18 @@ def test_panel_commands_answer_cleanly_when_setup_failed():
 
 def test_reauth_targets_the_account_with_the_expired_login():
     mod = _load()
-    mod.ir = MagicMock()
     a, b = types.SimpleNamespace(entry_id="a"), types.SimpleNamespace(entry_id="b")
-    hass = types.SimpleNamespace(config_entries=types.SimpleNamespace(async_entries=lambda d: [a, b]))
-    mod.ir.async_get.return_value.async_get_issue.side_effect = lambda d, i: i == "bankid_expired_b"
+    open_for = set()  # accounts HA opened a reauth flow for (it does when a login is rejected)
+
+    def progress(domain, match_context):
+        assert domain == "malarenergi" and match_context["source"] == mod.SOURCE_REAUTH
+        return [{"flow_id": "f"}] if match_context["entry_id"] in open_for else []
+
+    flow = types.SimpleNamespace(async_progress_by_handler=progress)
+    hass = types.SimpleNamespace(config_entries=types.SimpleNamespace(async_entries=lambda d: [a, b], flow=flow))
+    open_for.add("b")
     assert mod._reauth_entry(hass) is b
-    mod.ir.async_get.return_value.async_get_issue.side_effect = lambda d, i: False
+    open_for.clear()
     assert mod._reauth_entry(hass) is a
 
 
@@ -147,7 +138,6 @@ def test_panel_reauth_replaces_the_open_flow_and_judges_success_by_new_tokens():
     sys.modules.setdefault("homeassistant.core", MagicMock()).callback = lambda f: f
     mod = _load()
     mod.ir = MagicMock()
-    mod.ir.async_get.return_value.async_get_issue.return_value = True
     entry = types.SimpleNamespace(entry_id="e1", data={"tokens": {"a": 1}})
     flow = MagicMock()
     flow.async_progress_by_handler.return_value = [{"flow_id": "old"}]

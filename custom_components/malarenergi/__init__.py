@@ -14,7 +14,7 @@ import voluptuous as vol
 from aiohttp import web
 from homeassistant.components import persistent_notification, websocket_api
 from homeassistant.components.http import KEY_HASS, HomeAssistantView
-from homeassistant.config_entries import ConfigEntry
+from homeassistant.config_entries import SOURCE_REAUTH, ConfigEntry
 from homeassistant.core import HomeAssistant, ServiceCall, SupportsResponse, callback
 from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
 from homeassistant.helpers import issue_registry as ir
@@ -153,7 +153,8 @@ class MalarenergiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             out["unread"] = await self._section(prev.get("unread"), "inbox", fetch_unread)
             out["overdue"] = await self._section(prev.get("overdue"), "overdue invoices", fetch_overdue)
         except AuthError as err:
-            async_create_auth_issue(self.hass, self.config_entry)
+            # ConfigEntryAuthFailed makes HA start a reauth flow and show its own "Authentication expired"
+            # repair, which opens the BankID login; the notification reaches phones as well
             await self.notify(
                 "notify_auth", "Mälarenergi", "Inloggningen har gått ut. Logga in med BankID igen i Home Assistant."
             )
@@ -171,9 +172,8 @@ class MalarenergiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if prev.get("han") and out.get("han") != prev.get("han"):
                 st = ", ".join(v.lower() for v in out["han"].values())
                 await self.notify("notify_han_change", "Mälarenergi HAN-port", f"HAN-porten är nu: {st}.")
-        # logged in and fetching again: a fallback "login expired" alert and the repair are stale now
+        # logged in and fetching again: a fallback "login expired" alert is stale now
         persistent_notification.async_dismiss(self.hass, f"{DOMAIN}_{self.config_entry.entry_id}_notify_auth")
-        ir.async_delete_issue(self.hass, DOMAIN, auth_issue_id(self.config_entry.entry_id))
         return out
 
     @property
@@ -269,7 +269,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         async_get_clientsession(hass), Tokens(t["access_token"], t["refresh_token"], t["expires_at"]), _save
     )
     # Before the first refresh: if the login already expired at startup that refresh raises, and the
-    # repair's Learn more link and the panel's re-login must still work.
+    # panel's re-login must still work.
     if not hass.data.get(f"{DOMAIN}_ws"):
         for cmd in (
             ws_data,
@@ -297,34 +297,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 REAUTH_KEY = f"{DOMAIN}_panel_reauth"  # flow_id -> (entry_id, tokens before the login)
 
 
-def _reauth_entry(hass: HomeAssistant) -> ConfigEntry:
-    """The account whose login expired (it has the repair), else the first one."""
-    entries = hass.config_entries.async_entries(DOMAIN)
-    issues = ir.async_get(hass)
-    return next((e for e in entries if issues.async_get_issue(DOMAIN, auth_issue_id(e.entry_id))), entries[0])
-
-
-def auth_issue_id(entry_id: str) -> str:
-    return f"bankid_expired_{entry_id}"
-
-
-def async_create_auth_issue(hass: HomeAssistant, entry: ConfigEntry) -> None:
-    """Settings -> Repairs entry for an expired BankID login; Learn more opens the panel, where it's fixed."""
-    ir.async_create_issue(
-        hass,
-        DOMAIN,
-        auth_issue_id(entry.entry_id),
-        is_fixable=False,
-        severity=ir.IssueSeverity.ERROR,  # nothing updates until the login is renewed
-        translation_key="bankid_expired",
-        translation_placeholders={"title": entry.title},
-        # homeassistant:// is the only non-http form the Repairs dialog accepts; it opens the panel in place
-        learn_more_url="homeassistant://malarenergi",
+def _reauth_flows(hass: HomeAssistant, entry: ConfigEntry) -> list[dict[str, Any]]:
+    """HA's open reauth flows for an account: HA starts one when its login is rejected."""
+    return hass.config_entries.flow.async_progress_by_handler(
+        DOMAIN, match_context={"source": SOURCE_REAUTH, "entry_id": entry.entry_id}
     )
 
 
-async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
-    ir.async_delete_issue(hass, DOMAIN, auth_issue_id(entry.entry_id))
+def _reauth_entry(hass: HomeAssistant) -> ConfigEntry:
+    """The account whose login expired (HA has a reauth flow open for it), else the first one."""
+    entries = hass.config_entries.async_entries(DOMAIN)
+    return next((e for e in entries if _reauth_flows(hass, e)), entries[0])
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
@@ -542,19 +525,15 @@ def ws_reauth_cancel(hass, connection, msg):
 async def ws_reauth(hass, connection, msg):
     """Start a reauth flow and drive it to its BankID step; returns the login page URL so the panel can
     show it in place (no detour via Settings → Devices & services)."""
-    from homeassistant.config_entries import SOURCE_REAUTH
-
     # by config entry, not coordinator: when the login expired at startup, setup failed and there's none
     entry = _reauth_entry(hass)
     # HA already opened a reauth flow when the login failed; replace it rather than leave a second one
-    flows = hass.config_entries.flow.async_progress_by_handler(
-        DOMAIN, match_context={"source": SOURCE_REAUTH, "entry_id": entry.entry_id}
-    )
+    flows = _reauth_flows(hass, entry)
     for flow in flows:
         hass.config_entries.flow.async_abort(flow["flow_id"])
     if flows:
         # HA 2025.x keeps its "reauthentication required" repair after an abort (2026 removes it itself);
-        # drop it so it doesn't point at a flow that's gone. Our own repair stays until the login works.
+        # drop it so it doesn't point at a flow that's gone. The new flow below gets a repair of its own.
         ir.async_delete_issue(hass, "homeassistant", f"config_entry_reauth_{DOMAIN}_{entry.entry_id}")
     res = await hass.config_entries.flow.async_init(
         DOMAIN, context={"source": SOURCE_REAUTH, "entry_id": entry.entry_id}, data=dict(entry.data)
