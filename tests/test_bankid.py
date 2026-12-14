@@ -8,6 +8,7 @@ import sys
 import types
 from unittest.mock import MagicMock
 
+import aiohttp
 import pytest
 
 ROOT = pathlib.Path(__file__).parents[1] / "custom_components" / "malarenergi"
@@ -70,14 +71,18 @@ ORDER_PAGE = (
 
 
 class _Resp:
-    def __init__(self, body):
-        self.body, self.status = body, 200
+    def __init__(self, body, status=200):
+        self.body, self.status = body, status
 
     async def __aenter__(self):
         return self
 
     async def __aexit__(self, *exc):
         return False
+
+    def raise_for_status(self):
+        if self.status >= 400:
+            raise aiohttp.ClientResponseError(None, (), status=self.status)
 
     async def text(self):
         return self.body
@@ -89,19 +94,22 @@ class _Resp:
 class _Session:
     """Mitt Mälarenergi's login pages (aioresponses can't mock this aiohttp version)."""
 
-    def __init__(self):
+    def __init__(self, status=200):
         self.sent = []
+        self.status = status  # of every answer: 503 plays an error page
 
     def get(self, url, **kw):
         assert url.startswith("https://identity.malarenergi.se/connect/authorize?")
-        return _Resp(LOGIN_FORM)
+        return _Resp(LOGIN_FORM, self.status)
 
     def post(self, url, **kw):
         self.sent.append((url, kw))
         if url.endswith("/BankID/Login"):
-            return _Resp(ORDER_PAGE)
+            return _Resp(ORDER_PAGE, self.status)
+        if url.endswith("/BankID/QrCode"):
+            return _Resp({"qrCodeAsBase64": "TkVX"}, self.status)
         assert url.endswith("/BankID/Collect")
-        return _Resp({"status": "failed", "hintCode": "startFailed", "message": "Starta BankID-appen."})
+        return _Resp({"status": "failed", "hintCode": "startFailed", "message": "Starta BankID-appen."}, self.status)
 
     async def close(self):
         pass
@@ -119,6 +127,35 @@ async def test_one_order_has_both_the_qr_and_the_autostart_token():
     assert await login.collect() is None
     assert session.sent[1][1]["json"]["orderRef"] == "ref-1"
     assert (login.status, login.hint_code) == ("failed", "startFailed")
+    await login.refresh_qr()  # a frame is only worth a short wait
+    assert login.qr_png_b64 == "TkVX" and session.sent[2][1]["timeout"] is api.QR_TIMEOUT
+
+
+async def test_a_server_error_page_is_a_retryable_failure_not_an_answer():
+    api = _load("api")
+    login = api.BankIDLogin(lambda: _Session(status=503))
+    with pytest.raises(aiohttp.ClientResponseError):
+        await login.start()
+    login._order_ref = "ref-1"
+    with pytest.raises(aiohttp.ClientResponseError):  # not read as a failed order
+        await login.collect()
+    # any other status is Mälarenergi's answer about the order, read as before
+    login = api.BankIDLogin(lambda: _Session(status=400))
+    login._order_ref = "ref-1"
+    assert await login.collect() is None
+    assert (login.status, login.hint_code) == ("failed", "startFailed")
+
+
+async def test_login_requests_give_up_on_a_stuck_connection():
+    api, view = _load("api"), _load("bankid_view")
+    # a handshake that loses packets is abandoned for a new try long before TCP's own ~30 s of retries
+    assert api.LOGIN_TIMEOUT.sock_connect and api.LOGIN_TIMEOUT.sock_connect < 10
+    assert api.LOGIN_TIMEOUT.total and api.LOGIN_TIMEOUT.total <= 30
+    session = view._login_session()
+    try:
+        assert session.timeout is api.LOGIN_TIMEOUT
+    finally:
+        await session.close()
 
 
 class _FakeLogin:
@@ -174,6 +211,127 @@ async def test_attempt_renews_an_expired_order_and_its_app_link(monkeypatch):
     assert att.status == "complete" and att.tokens == "tokens" and att.done
     assert hass.config_entries.flow.calls == [("flow-1", {"done": True})]
     assert att.key not in view.ATTEMPTS
+
+
+class _FlakyLogin:
+    """A bad line: the first order doesn't start, then one poll and one token fetch fail; each try goes through."""
+
+    made = []
+    att = None
+    seen_retrying = []
+
+    def __init__(self, factory):
+        self.n = len(_FlakyLogin.made) + 1
+        _FlakyLogin.made.append(self)
+        self.status, self.message, self.hint_code, self.qr_png_b64, self.autostart_token = "starting", "", "", "", ""
+        self.polls = self.fetches = 0
+
+    def _seen(self):
+        _FlakyLogin.seen_retrying.append(_FlakyLogin.att.retrying)
+
+    async def start(self, this_device=False):
+        if self.n == 1:
+            raise TimeoutError
+        self._seen()
+        self.status, self.qr_png_b64, self.autostart_token = "pending", "QR", "tok"
+
+    async def collect(self):
+        self.polls += 1
+        if self.polls == 1:
+            raise aiohttp.ServerDisconnectedError
+        self._seen()
+        self.status = "complete"
+        return "/connect/authorize/callback?x=1"
+
+    async def finish(self, url):
+        self.fetches += 1
+        if self.fetches == 1:
+            raise aiohttp.ClientConnectionError("connection reset")
+        self._seen()
+        return "tokens"
+
+    async def close(self):
+        pass
+
+
+def _quick_sleep(monkeypatch, view):
+    real_sleep = asyncio.sleep
+    monkeypatch.setattr(view.asyncio, "sleep", lambda s: real_sleep(0))
+
+
+async def test_network_failures_are_retried_instead_of_ending_the_login(monkeypatch):
+    view = _load("bankid_view")
+    _FlakyLogin.made, _FlakyLogin.seen_retrying = [], []
+    monkeypatch.setattr(view, "BankIDLogin", _FlakyLogin)
+    _quick_sleep(monkeypatch, view)
+    hass = _hass()
+    att = _FlakyLogin.att = view.LoginAttempt(hass, "flow-1")
+    view.ATTEMPTS[att.key] = att
+    await att._run()
+    assert len(_FlakyLogin.made) == 2  # the order that didn't start was tried again on a new session
+    assert _FlakyLogin.seen_retrying == [True, True, True]  # the page said so while each retry ran
+    assert att.status == "complete" and att.tokens == "tokens" and not att.retrying
+    assert hass.config_entries.flow.calls == [("flow-1", {"done": True})]
+
+
+async def test_the_login_gives_up_when_mitt_malarenergi_stays_unreachable(monkeypatch):
+    view = _load("bankid_view")
+
+    class Unreachable(_FlakyLogin):
+        async def start(self, this_device=False):
+            raise aiohttp.ClientConnectionError("no route to host")
+
+    _FlakyLogin.made = []
+    monkeypatch.setattr(view, "BankIDLogin", Unreachable)
+    _quick_sleep(monkeypatch, view)
+    hass = _hass()
+    att = view.LoginAttempt(hass, "flow-1")
+    view.ATTEMPTS[att.key] = att
+    await att._run()
+    assert len(_FlakyLogin.made) == view.NETWORK_TRIES
+    assert att.status == "error" and att.message == view.NO_CONTACT and att.done and not att.retrying
+    assert hass.config_entries.flow.calls == [("flow-1", {"done": True})]
+
+
+async def test_a_slow_order_start_is_logged(monkeypatch, caplog):
+    view = _load("bankid_view")
+    _FakeLogin.made = []
+    monkeypatch.setattr(view, "BankIDLogin", _FakeLogin)
+    monkeypatch.setattr(view, "SLOW_START", -1)  # every start counts as slow
+    att = view.LoginAttempt(_hass(), "flow-1")
+    await att._new_order()
+    assert "connection to Mälarenergi is slow" in caplog.text
+
+
+async def test_a_qr_frame_that_times_out_is_skipped():
+    view = _load("bankid_view")
+    att = view.LoginAttempt(_hass(), "flow-1")
+
+    async def slow_frame():
+        raise TimeoutError
+
+    att._login = types.SimpleNamespace(refresh_qr=slow_frame, qr_png_b64="OLD", autostart_token="")
+    att.status = "pending"
+    await att.fresh_qr()  # no exception: the page asks for the next frame within a second
+    assert att.state()["qr"] == "OLD"
+
+
+def test_the_page_shows_a_spinner_not_a_broken_image_while_the_order_starts():
+    view = _load("bankid_view")
+    att = view.LoginAttempt(_hass(), "flow-1")
+    st = att.state()
+    assert (st["status"], st["qr"], st["app_url"], st["retrying"]) == ("starting", "", "", False)
+    att.retrying = True
+    assert att.state()["retrying"] is True
+    page = view.PAGE
+    # no <img> without a src (a broken image) while there's no QR code: a spinner stands in for it
+    assert '<img id=q alt="BankID QR" hidden>' in page and "<div class=ph id=ph>" in page
+    assert "[hidden]{display:none!important}" in page
+    assert "r.retrying?T.retry:r.status==='starting'?" in page and "T.slow" in page
+    for text in ("starting:'Startar BankID…'", "slow:'Väntar på svar", "retry:'Får inget svar från Mälarenergi"):
+        assert text in page
+    for text in ("starting:'Starting BankID…'", "slow:'Waiting for", "retry:'No answer from Mälarenergi"):
+        assert text in page
 
 
 def test_page_state_and_open_redirect_follow_the_current_order():

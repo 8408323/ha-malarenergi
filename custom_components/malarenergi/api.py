@@ -43,6 +43,12 @@ SCOPE = "openid profile myme_bff_api myme_profile IdentityServerApi offline_acce
 BANKID_APP = "https://app.bankid.com/"
 # HA's shared session waits up to 5 minutes for a response; a hung request would stall a whole refresh
 REQUEST_TIMEOUT = aiohttp.ClientTimeout(total=60)
+# BankID login requests. On a line that drops packets, a TCP connect can take ~30 s while the kernel retries the
+# handshake: give up on one after 5 s and let the login retry on a new connection, and never let a request stall
+# the login for minutes.
+LOGIN_TIMEOUT = aiohttp.ClientTimeout(total=20, connect=10, sock_connect=5)
+# An animated-QR frame is only good for about a second, and the page asks for a new one right away
+QR_TIMEOUT = aiohttp.ClientTimeout(total=4)
 UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Safari/537.36"
 
 
@@ -60,6 +66,13 @@ class HttpStatusError(MalarenergiError):
     def __init__(self, message: str, status: int) -> None:
         super().__init__(message)
         self.status = status
+
+
+def _raise_for_server_error(r: aiohttp.ClientResponse) -> None:
+    """A 5xx page is a passing failure on Mälarenergi's side, raised as ClientResponseError so the login tries
+    again like after a network error; any other status is the server's answer and is read as before."""
+    if r.status >= 500:
+        r.raise_for_status()
 
 
 def _hidden(page: str, field_id: str) -> str:
@@ -132,6 +145,7 @@ class BankIDLogin:
             "nonce": secrets.token_urlsafe(16),
         }
         async with self._session.get(f"{IDENTITY}/connect/authorize?{urlencode(q)}") as r:
+            _raise_for_server_error(r)
             page = await r.text()
         form = {
             "ReturnUrl": _hidden(page, "ReturnUrl"),
@@ -141,6 +155,7 @@ class BankIDLogin:
         if not form["__RequestVerificationToken"]:
             raise MalarenergiError("login page layout changed (no form token)")
         async with self._session.post(f"{IDENTITY}/BankID/Login", data=form) as r:
+            _raise_for_server_error(r)
             page = await r.text()
         self._order_ref = _hidden(page, "LoginOrderRef")
         self._qr_state = _hidden(page, "QrCodeStartState")
@@ -160,7 +175,9 @@ class BankIDLogin:
     async def refresh_qr(self) -> None:
         if not self._qr_state:
             return
-        async with self._session.post(f"{IDENTITY}/BankID/QrCode", json={"qrStartState": self._qr_state}) as r:
+        async with self._session.post(
+            f"{IDENTITY}/BankID/QrCode", json={"qrStartState": self._qr_state}, timeout=QR_TIMEOUT
+        ) as r:
             if r.status == 200:
                 self.qr_png_b64 = (await r.json(content_type=None)).get("qrCodeAsBase64", self.qr_png_b64)
 
@@ -177,6 +194,7 @@ class BankIDLogin:
         }
         self._counter += 1
         async with self._session.post(f"{IDENTITY}/BankID/Collect", json=body) as r:
+            _raise_for_server_error(r)  # a server error page isn't an answer about the order: polled again
             data = await r.json(content_type=None)
         self.message = data.get("message") or ""
         self.hint_code = data.get("hintCode") or ""

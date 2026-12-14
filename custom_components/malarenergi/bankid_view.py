@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import secrets
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 import aiohttp
@@ -21,7 +22,7 @@ from aiohttp import web
 from homeassistant.components.http import HomeAssistantView
 from homeassistant.core import HomeAssistant
 
-from .api import UA, BankIDLogin, MalarenergiError, Tokens, bankid_app_url
+from .api import LOGIN_TIMEOUT, UA, BankIDLogin, MalarenergiError, Tokens, bankid_app_url
 
 _LOGGER = logging.getLogger(__name__)
 PATH = "/api/malarenergi/bankid"
@@ -29,14 +30,24 @@ ATTEMPTS: dict[str, LoginAttempt] = {}
 MAX_SECONDS = 8 * 60
 # BankID hint codes of an order nobody acted on in time: start a new one instead of failing
 RENEW_HINTS = ("startFailed", "expiredTransaction")
+# A request that fails on the network (no connection, a timeout, a server error page) is tried again, up to this
+# many times in a row, before the login gives up: a blip on the line mustn't end a login.
+NETWORK_TRIES = 5
+RETRY_DELAY = 1.0
+SLOW_START = 10  # seconds; a slower order start is logged, so a slow login page can be traced to the connection
+NO_CONTACT = (
+    "Fick inget svar från Mälarenergi. Kontrollera internetanslutningen och starta inloggningen igen i Home Assistant."
+)
 
 PAGE = """<!doctype html><html lang=sv><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
 <title>Mälarenergi – BankID</title>
 <style>body{margin:0;min-height:100vh;display:grid;place-items:center;font:16px/1.5 system-ui,sans-serif;background:#0f1724;color:#e8eef6}
-.c{text-align:center;padding:24px 20px;max-width:360px}h2{margin:0 0 16px}
+[hidden]{display:none!important}.c{text-align:center;padding:24px 20px;max-width:360px}h2{margin:0 0 16px}
 .w{display:flex;flex-direction:column;gap:14px}.mob #same{order:-1}
 section{background:#16202f;border-radius:16px;padding:16px}.lbl{margin:0 0 10px;font-weight:600}
-img{width:220px;height:220px;background:#fff;padding:12px;border-radius:14px}
+img,.ph{width:220px;height:220px;background:#fff;padding:12px;border-radius:14px}
+.ph{display:inline-grid;place-items:center}.sp{width:40px;height:40px;border:4px solid #d0d7de;border-top-color:#1f6feb;border-radius:50%;animation:r 1s linear infinite}
+@keyframes r{to{transform:rotate(360deg)}}
 a.b{display:block;padding:14px 18px;border-radius:12px;background:#1f6feb;color:#fff;text-decoration:none;font-weight:600;font-size:17px}
 a.b.off{opacity:.45;pointer-events:none}a.l{color:#9fc3ff}
 .m{opacity:.8;font-size:14px;margin:8px 0 0}.ok{color:#3fb950;font-size:22px}
@@ -44,7 +55,8 @@ a.b.off{opacity:.45;pointer-events:none}a.l{color:#9fc3ff}
 @keyframes p{50%{opacity:.2}}.dead img,.dead a.b{opacity:.15;pointer-events:none}#s{min-height:42px}</style>
 <div class=c><h2 id=h></h2>
 <div class=w id=w>
-<section id=other><p class=lbl id=o-t></p><img id=q alt="BankID QR"><p class=m id=l><span class=live></span><span id=l-t></span></p></section>
+<section id=other><p class=lbl id=o-t></p><img id=q alt="BankID QR" hidden><div class=ph id=ph><span class=sp></span></div>
+<p class=m id=l hidden><span class=live></span><span id=l-t></span></p></section>
 <section id=same><a class="b off" id=a href="#" target=_blank rel=noopener></a>
 <p class=m><span id=alt-t></span> <a class=l id=a2 href="#" target=_top></a></p></section>
 </div>
@@ -56,26 +68,35 @@ const T=sv?{h:'Logga in med BankID',open:'Öppna BankID på den här enheten',al
   other:'BankID på en annan enhet: skanna QR-koden',live:'QR-koden uppdateras varje sekund',
   hint:'Tryck på knappen för att öppna BankID här, eller skanna QR-koden med BankID på en annan enhet.',
   ok:'✓ Inloggad',close:'Du kan stänga fönstret och gå tillbaka till Home Assistant.',
-  gone:'Den här inloggningen är avslutad. Stäng fönstret och starta om i Home Assistant.',fail:'Inloggningen misslyckades.'}
+  gone:'Den här inloggningen är avslutad. Stäng fönstret och starta om i Home Assistant.',fail:'Inloggningen misslyckades.',
+  starting:'Startar BankID…',slow:'Väntar på svar från Mälarenergi…',
+  retry:'Får inget svar från Mälarenergi just nu. Försöker igen…'}
  :{h:'Log in with BankID',open:'Open BankID on this device',alt:"The app doesn't open?",alt2:'Try this link',
   other:'BankID on another device: scan the QR code',live:'The QR code updates every second',
   hint:'Tap the button to open BankID here, or scan the QR code with BankID on another device.',
   ok:'✓ Logged in',close:'You can close this window and go back to Home Assistant.',
-  gone:'This login has ended. Close the window and start again in Home Assistant.',fail:'The login failed.'};
+  gone:'This login has ended. Close the window and start again in Home Assistant.',fail:'The login failed.',
+  starting:'Starting BankID…',slow:'Waiting for Mälarenergi to answer…',
+  retry:'No answer from Mälarenergi right now. Trying again…'};
 document.documentElement.lang=sv?'sv':'en';
 $('h').textContent=T.h; $('a').textContent=T.open; $('alt-t').textContent=T.alt; $('a2').textContent=T.alt2;
 $('o-t').textContent=T.other; $('l-t').textContent=T.live;
 // phones and tablets (iPadOS reports a Mac, but has touch): the BankID button first, QR below
 if(/Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent)||(navigator.maxTouchPoints>1&&/Mac/.test(navigator.platform))) $('w').classList.add('mob');
-function end(){ document.querySelector('.c').classList.add('dead'); $('l').textContent=''; }
+// ended before any order had a QR code: neither the QR nor the button can be used, only the message is left
+function end(){ document.querySelector('.c').classList.add('dead'); if($('q').hidden) $('w').hidden=true; $('l').textContent=''; }
+const t0=Date.now();
 async function tick(){
   let r; try{ r=await (await fetch(base+'/state',{cache:'no-store'})).json(); }catch(e){ setTimeout(tick,1500); return; }
-  if(r.qr) $('q').src='data:image/png;base64,'+r.qr;
+  // a spinner stands in for the QR code until the first order has one (no broken image while it starts)
+  if(r.qr){ $('q').src='data:image/png;base64,'+r.qr; if($('ph')){ $('ph').remove(); $('q').hidden=false; $('l').hidden=false; } }
   // Universal link: works from frames, the HA companion app and mobile browsers, where a bankid:/// link is
   // often silently ignored; bankid:/// stays as the fallback. redirect=null: the user switches back themselves.
   if(r.app_url){ $('a').href=r.app_url; $('a').classList.remove('off'); $('a2').href=r.app_url_legacy; }
-  // Mälarenergi's hints only mention the QR code; this page offers both ways
-  $('s').textContent=(!r.message||/QR/i.test(r.message))?T.hint:r.message;
+  // while the first order starts: say so, and that it's slow or being retried. Mälarenergi's hints only mention
+  // the QR code; this page offers both ways
+  $('s').textContent=r.retrying?T.retry:r.status==='starting'?(Date.now()-t0>8000?T.slow:T.starting)
+    :(!r.message||/QR/i.test(r.message))?T.hint:r.message;
   if(r.status==='complete'){ document.querySelector('.c').innerHTML='<p class=ok></p><p></p>';
     document.querySelector('.ok').textContent=T.ok; document.querySelector('.ok+p').textContent=T.close;
     if(parent!==window) parent.postMessage({malarenergi:'bankid-complete'}, location.origin);  // shown inside the panel
@@ -86,6 +107,11 @@ async function tick(){
 }
 tick();
 </script></html>"""
+
+
+def _login_session() -> aiohttp.ClientSession:
+    """A login's own session (its own cookie jar, so parallel logins never mix), with the login timeouts."""
+    return aiohttp.ClientSession(headers={"User-Agent": UA}, timeout=LOGIN_TIMEOUT)
 
 
 def bankid_links(attempt: LoginAttempt) -> dict[str, str]:
@@ -116,6 +142,7 @@ class LoginAttempt:
         self._task: asyncio.Task | None = None
         self._qr_at = 0.0
         self._cancelled = False
+        self.retrying = False  # the last request to Mälarenergi failed and is being tried again
 
     @property
     def url(self) -> str:
@@ -140,6 +167,7 @@ class LoginAttempt:
         return {
             "status": self.status,
             "message": self.message,
+            "retrying": self.retrying,
             "qr": lg.qr_png_b64 if lg else "",
             "app_url": self.app_url(),
             "app_url_legacy": self.app_url(legacy=True),
@@ -149,11 +177,38 @@ class LoginAttempt:
         ATTEMPTS[self.key] = self
         self._task = self.hass.async_create_background_task(self._run(), "malarenergi_bankid")
 
+    async def _with_retries(self, what: str, call: Callable[[], Awaitable[Any]]) -> Any:
+        """Run ``call``; when it fails on the network or with an error page, run it again (the page says so) up
+        to NETWORK_TRIES times in a row, then give the login up."""
+        tries = 1
+        while True:
+            try:
+                result = await call()
+            except (aiohttp.ClientError, TimeoutError) as err:
+                _LOGGER.debug("BankID login: %s failed (try %d of %d): %r", what, tries, NETWORK_TRIES, err)
+                if tries == NETWORK_TRIES:
+                    self.retrying = False
+                    raise MalarenergiError(NO_CONTACT) from err
+                tries += 1
+                self.retrying = True
+                await asyncio.sleep(RETRY_DELAY)
+            else:
+                self.retrying = False
+                return result
+
     async def _new_order(self) -> None:
-        if self._login:
-            await self._login.close()
-        self._login = BankIDLogin(lambda: aiohttp.ClientSession(headers={"User-Agent": UA}))
-        await self._login.start()
+        loop = asyncio.get_running_loop()
+        began = loop.time()
+
+        async def start() -> None:  # each try on a new session: a stuck connection isn't reused
+            if self._login:
+                await self._login.close()
+            self._login = BankIDLogin(_login_session)
+            await self._login.start()
+
+        await self._with_retries("starting the order", start)
+        if (took := loop.time() - began) > SLOW_START:
+            _LOGGER.warning("Starting the BankID login took %.0f s: the connection to Mälarenergi is slow", took)
 
     async def fresh_qr(self) -> None:
         """Called by the page's poll: fetch the current animated-QR frame (max ~1/s)."""
@@ -162,8 +217,8 @@ class LoginAttempt:
             self._qr_at = loop.time()
             try:
                 await self._login.refresh_qr()
-            except aiohttp.ClientError:
-                pass
+            except (aiohttp.ClientError, TimeoutError):
+                pass  # the page asks again within a second
 
     async def _run(self) -> None:
         loop = asyncio.get_running_loop()
@@ -172,10 +227,11 @@ class LoginAttempt:
             await self._new_order()
             self.status = "pending"
             while loop.time() < deadline:
-                url = await self._login.collect()
+                url = await self._with_retries("polling the order", self._login.collect)
                 self.message = self._login.message
                 if url:
-                    self.tokens = await self._login.finish(url)
+                    # signed already, so worth retrying: the callback hands out a new authorization code each time
+                    self.tokens = await self._with_retries("fetching the tokens", lambda: self._login.finish(url))
                     self.status = "complete"
                     break
                 if self._login.status == "failed":
