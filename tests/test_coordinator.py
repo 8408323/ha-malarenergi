@@ -168,4 +168,6 @@ def test_auth_errors_are_not_swallowed():
     errors["inbox"] = mod.AuthError("rejected")
     with pytest.raises(sys.modules["homeassistant.exceptions"].ConfigEntryAuthFailed):
         _refresh(mod, self)
-    mod.ir.async_create_issue.assert_called_once()
+    # HA's own "Authentication expired" repair (from ConfigEntryAuthFailed) is the only one, plus the alert
+    mod.ir.async_create_issue.assert_not_called()
+    assert self.notify.await_args.args[0] == "notify_auth"

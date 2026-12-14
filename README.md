@@ -63,9 +63,10 @@ The sidebar dashboard, shown with **made-up demo data** (no real account): see
 The login window stays open for 8 minutes; a BankID order nobody signed is renewed automatically every
 30 seconds. After that the window says the time ran out — start again from step 1.
 
-Logging in again works the same way: from the reauthentication prompt under **Settings → Devices &
-services**, or from the Mälarenergi panel (**Settings → Log in again with BankID**), which the
-"log in with BankID again" repair links to.
+Logging in again works the same way: from Home Assistant's **Authentication expired for Mälarenergi**
+repair (or the reauthentication prompt under **Settings → Devices & services**), or from the
+Mälarenergi panel (**Settings → Log in again with BankID**). When the login expires you also get a
+notification, unless you turned that alert off in the panel's settings.
 
 ## Authentication
 
