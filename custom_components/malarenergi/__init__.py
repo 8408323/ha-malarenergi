@@ -294,7 +294,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     return True
 
 
-REAUTH_KEY = f"{DOMAIN}_panel_reauth"  # flow_id -> (entry_id, tokens before the login)
+REAUTH_KEY = f"{DOMAIN}_panel_reauth"  # flow_id -> (entry_id, tokens before the login, replaced HA's flow)
 
 
 def _reauth_flows(hass: HomeAssistant, entry: ConfigEntry) -> list[dict[str, Any]]:
@@ -308,6 +308,20 @@ def _reauth_entry(hass: HomeAssistant) -> ConfigEntry:
     """The account whose login expired (HA has a reauth flow open for it), else the first one."""
     entries = hass.config_entries.async_entries(DOMAIN)
     return next((e for e in entries if _reauth_flows(hass, e)), entries[0])
+
+
+def _end_panel_reauth(hass: HomeAssistant, flow_id: str) -> bool:
+    """Forget a panel login whose flow is over; True if it saved new tokens. One that replaced HA's own
+    reauth flow and didn't log in starts HA's again, so its "Authentication expired" repair comes back."""
+    started = hass.data.get(REAUTH_KEY, {}).pop(flow_id, None)
+    entry = hass.config_entries.async_get_entry(started[0]) if started else None
+    if entry is None:
+        return False
+    if entry.data.get(CONF_TOKENS) != started[1]:
+        return True
+    if started[2]:
+        entry.async_start_reauth(hass)
+    return False
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
@@ -500,9 +514,7 @@ def ws_reauth_status(hass, connection, msg):
         pass
     # The flow is gone. It succeeded if it saved new tokens; judged from the entry, not the coordinator,
     # which doesn't exist yet while the reload it triggered is still running.
-    started = hass.data.get(REAUTH_KEY, {}).pop(msg["flow_id"], None)
-    entry = hass.config_entries.async_get_entry(started[0]) if started else None
-    connection.send_result(msg["id"], {"done": True, "ok": bool(entry and entry.data.get(CONF_TOKENS) != started[1])})
+    connection.send_result(msg["id"], {"done": True, "ok": _end_panel_reauth(hass, msg["flow_id"])})
 
 
 @websocket_api.websocket_command({vol.Required("type"): "malarenergi/reauth_cancel", vol.Required("flow_id"): str})
@@ -516,6 +528,7 @@ def ws_reauth_cancel(hass, connection, msg):
         hass.config_entries.flow.async_abort(msg["flow_id"])
     except UnknownFlow:
         pass
+    _end_panel_reauth(hass, msg["flow_id"])
     connection.send_result(msg["id"], {"ok": True})
 
 
@@ -533,7 +546,8 @@ async def ws_reauth(hass, connection, msg):
         hass.config_entries.flow.async_abort(flow["flow_id"])
     if flows:
         # HA 2025.x keeps its "reauthentication required" repair after an abort (2026 removes it itself);
-        # drop it so it doesn't point at a flow that's gone. The new flow below gets a repair of its own.
+        # drop it so it doesn't point at a flow that's gone. If the panel's login doesn't go through, HA's
+        # flow and its repair are started again (_end_panel_reauth).
         ir.async_delete_issue(hass, "homeassistant", f"config_entry_reauth_{DOMAIN}_{entry.entry_id}")
     res = await hass.config_entries.flow.async_init(
         DOMAIN, context={"source": SOURCE_REAUTH, "entry_id": entry.entry_id}, data=dict(entry.data)
@@ -541,5 +555,9 @@ async def ws_reauth(hass, connection, msg):
     if res.get("step_id") == "reauth_confirm":
         res = await hass.config_entries.flow.async_configure(res["flow_id"], {})
     if res.get("flow_id"):
-        hass.data.setdefault(REAUTH_KEY, {})[res["flow_id"]] = (entry.entry_id, entry.data.get(CONF_TOKENS))
+        hass.data.setdefault(REAUTH_KEY, {})[res["flow_id"]] = (
+            entry.entry_id,
+            entry.data.get(CONF_TOKENS),
+            bool(flows),
+        )
     connection.send_result(msg["id"], {"started": True, "flow_id": res.get("flow_id"), "url": res.get("url")})

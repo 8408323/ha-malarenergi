@@ -169,3 +169,48 @@ def test_panel_reauth_replaces_the_open_flow_and_judges_success_by_new_tokens():
     assert conn.send_result.call_args.args[1] == {"done": True, "ok": True}
     mod.ws_reauth_status(hass, conn, {"id": 3, "flow_id": "unknown"})  # aborted / not ours
     assert conn.send_result.call_args.args[1] == {"done": True, "ok": False}
+
+
+def test_panel_login_that_does_not_go_through_gives_back_the_ha_reauth_and_repair():
+    comps = sys.modules.setdefault("homeassistant.components", MagicMock())
+    comps.websocket_api.websocket_command = lambda schema: lambda f: f
+    comps.websocket_api.async_response = comps.websocket_api.require_admin = lambda f: f
+    sys.modules.setdefault("homeassistant.core", MagicMock()).callback = lambda f: f
+    mod = _load()
+    mod.ir = MagicMock()
+    entry = types.SimpleNamespace(entry_id="e1", data={"tokens": {"a": 1}}, async_start_reauth=MagicMock())
+    flow = MagicMock()
+    ids = iter(["p1", "p2", "p3"])
+
+    async def init(*a, **k):
+        return {"flow_id": next(ids), "step_id": "bankid", "url": "/x"}
+
+    flow.async_init = init
+
+    class UnknownFlow(Exception):
+        pass
+
+    sys.modules["homeassistant.data_entry_flow"] = types.SimpleNamespace(UnknownFlow=UnknownFlow)
+    hass = types.SimpleNamespace(
+        data={},
+        config_entries=types.SimpleNamespace(
+            flow=flow, async_entries=lambda d: [entry], async_get_entry=lambda eid: entry
+        ),
+    )
+    conn = MagicMock()
+
+    flow.async_progress_by_handler.return_value = [{"flow_id": "ha"}]  # the login expired: HA's flow is open
+    asyncio.run(mod.ws_reauth(hass, conn, {"id": 1}))
+    mod.ws_reauth_cancel(hass, conn, {"id": 2, "flow_id": "p1"})  # the BankID dialog closed without logging in
+    entry.async_start_reauth.assert_called_once_with(hass)  # HA's flow, and with it its repair, is back
+
+    asyncio.run(mod.ws_reauth(hass, conn, {"id": 3}))
+    flow.async_get.side_effect = UnknownFlow  # the flow ended without new tokens (e.g. another account)
+    mod.ws_reauth_status(hass, conn, {"id": 4, "flow_id": "p2"})
+    assert conn.send_result.call_args.args[1] == {"done": True, "ok": False}
+    assert entry.async_start_reauth.call_count == 2
+
+    flow.async_progress_by_handler.return_value = []  # logging in again while the login still works
+    asyncio.run(mod.ws_reauth(hass, conn, {"id": 5}))
+    mod.ws_reauth_cancel(hass, conn, {"id": 6, "flow_id": "p3"})
+    assert entry.async_start_reauth.call_count == 2  # there was no reauth to give back
